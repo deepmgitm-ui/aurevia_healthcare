@@ -7,6 +7,10 @@ import { motion } from "framer-motion";
 import { Send, Loader2, User, Phone, Activity, ChevronDown, ShieldCheck, MapPin, MessageSquare, CircleCheck, CircleAlert } from "lucide-react";
 import { siteLocationNames, siteLocations } from "@/lib/siteLocations";
 
+const CRM_LEAD_ENDPOINT = "https://aurevia-crm.onrender.com/api/website-leads";
+const CRM_RESPONSE_TIMEOUT_MS = 30_000;
+const EMAIL_NOTICE_TIMEOUT_MS = 6_000;
+
 const cityOptions = [...siteLocationNames, "Other"];
 const treatmentOptions = ["I'm not sure yet", "LASIK", "Cataract", "Sinus", "Tonsillectomy", "Septoplasty", "Eardrum repair", "Rhinoplasty", "Gynecomastia", "Kidney stones", "Dental", "Liposuction", "Lipoma", "Orthopedic"];
 
@@ -26,7 +30,9 @@ export default function ContactForm({ layout = "compact", plain = false, modalCo
   const formId = useId().replaceAll(":", "");
   const treatmentListId = `${formId}-treatment-options`;
   const formRef = useRef<HTMLFormElement>(null);
+  const submitInFlight = useRef(false);
   const [loading, setLoading] = useState(false);
+  const [invalidContact, setInvalidContact] = useState(false);
   const [status, setStatus] = useState<"idle" | "success" | "error">("idle");
   const [campaignLocation, setCampaignLocation] = useState<string | undefined>(initialLocation);
   const [campaignTracking, setCampaignTracking] = useState({ source: "", medium: "", campaign: "", content: "", term: "", landingPage: "" });
@@ -58,22 +64,37 @@ export default function ContactForm({ layout = "compact", plain = false, modalCo
   const sendEmail = async (e: FormEvent) => {
     e.preventDefault();
     const form = formRef.current;
-    if (!form) return;
+    if (!form || submitInFlight.current) return;
 
-    setLoading(true);
+    setStatus("idle");
+    setInvalidContact(false);
     const serviceID = "service_99t3hcb";
     const templateID = "template_z1t5gbg";
     const publicKey = "oTUcVeYLoEJEImySX";
     const values = new FormData(form);
     const value = (key: string) => String(values.get(key) ?? "").trim();
 
+    const name = value("user_name");
+    const phone = value("user_phone");
+    const digitCount = phone.replace(/\D/g, "").length;
+    if (name.length < 2 || digitCount < 10 || digitCount > 15) {
+      setInvalidContact(true);
+      setStatus("error");
+      return;
+    }
+
+    submitInFlight.current = true;
+    setLoading(true);
+    const controller = new AbortController();
+    const responseTimer = setTimeout(() => controller.abort(), CRM_RESPONSE_TIMEOUT_MS);
     try {
-      const crmResponse = await fetch("https://aurevia-crm.onrender.com/api/website-leads", {
+      const crmResponse = await fetch(CRM_LEAD_ENDPOINT, {
+        signal: controller.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: value("user_name"),
-          phone: value("user_phone"),
+          name,
+          phone,
           city: value("user_city") || leadLocation || "",
           treatment: value("user_treatment") || initialTreatment || "",
           message: value("user_message"),
@@ -86,15 +107,26 @@ export default function ContactForm({ layout = "compact", plain = false, modalCo
         }),
       });
       const crmResult = await crmResponse.json().catch(() => null);
+      clearTimeout(responseTimer);
       if (!crmResponse.ok || crmResult?.success !== true) {
-        throw new Error(crmResult?.error || "CRM could not save this request.");
+        if (crmResponse.status === 400) setInvalidContact(true);
+        throw new Error("The CRM did not confirm this request.");
       }
 
       // The CRM is the source of truth. EmailJS remains a secondary notification.
+      let mailTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await emailjs.sendForm(serviceID, templateID, form, publicKey);
-      } catch (error) {
-        console.error("CRM saved the lead, but the EmailJS notification failed.", error);
+        await Promise.race([
+          emailjs.sendForm(serviceID, templateID, form, publicKey),
+          new Promise<void>((resolve) => {
+            mailTimer = setTimeout(resolve, EMAIL_NOTICE_TIMEOUT_MS);
+          }),
+        ]);
+      } catch {
+        // The lead is already in the CRM. Do not log patient data or show a submission failure.
+        console.warn("Consultation email notice failed after CRM confirmation.");
+      } finally {
+        clearTimeout(mailTimer);
       }
 
       if (compactLead) {
@@ -110,13 +142,18 @@ export default function ContactForm({ layout = "compact", plain = false, modalCo
       setStatus("success");
       form.reset();
       setTimeout(() => setStatus("idle"), 5000);
-    } catch (error) {
+    } catch {
       setStatus("error");
-      console.error("Failed to submit the consultation request.", error);
     } finally {
+      clearTimeout(responseTimer);
+      submitInFlight.current = false;
       setLoading(false);
     }
   };
+
+  const submitError = invalidContact
+    ? (isHindi ? "कृपया अपना नाम और सही फ़ोन नंबर दर्ज करें।" : "Enter your name and a valid phone number with 10 to 15 digits.")
+    : (isHindi ? "हम आपके अनुरोध की पुष्टि नहीं कर सके। कृपया बाद में कोशिश करें या हमें कॉल करें।" : "We couldn't confirm your request. Please try again later or call us directly.");
 
   const formElement = (
     <form ref={formRef} onSubmit={sendEmail} className={`healthcare-form space-y-6 w-full ${modalCompact ? "consultation-compact-form" : ""}`}>
@@ -202,7 +239,7 @@ export default function ContactForm({ layout = "compact", plain = false, modalCo
       )}
       {status === "error" && (
         <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="bg-red-50 border border-red-200 text-red-700 p-4 rounded-xl text-center font-medium">
-          <CircleAlert size={19} aria-hidden="true" /> {isHindi ? "?????? ???? ???? ?? ???? ????? ?????? ?? ???? ???? ??? ?????" : "Failed to send. Please verify your details or call us directly."}
+          <CircleAlert size={19} aria-hidden="true" /> {submitError}
         </motion.div>
       )}
     </form>
@@ -243,7 +280,7 @@ export default function ContactForm({ layout = "compact", plain = false, modalCo
       </button>
       <p className="compact-lead-privacy"><ShieldCheck size={14} aria-hidden="true" />{isHindi ? "????? ??? ???? ???? ?????? ??????" : "Your details stay private. Our team will be in touch."}</p>
       {status === "success" && <p role="status" className="compact-lead-status success">{isHindi ? "??????? ??? ???? ?? ??? ???????? ????? ??? 30 ???? ?? ???? ???? ?????? ??????" : "Thank you for booking your consultation. We'll contact you within 30 minutes."}</p>}
-      {status === "error" && <p role="alert" className="compact-lead-status error">{isHindi ? "?????? ???? ???? ?? ???? ????? ??? ?? ????? ?????" : "We couldn't send your request. Please try again."}</p>}
+      {status === "error" && <p role="alert" className="compact-lead-status error">{submitError}</p>}
     </form>
   );
 
